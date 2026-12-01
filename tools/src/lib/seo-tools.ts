@@ -2018,6 +2018,102 @@ export function extractVisibleText(html: string): string {
     .trim();
 }
 
+const HTML_ENTITY_CHARS: Record<string, string> = {
+  nbsp: " ",
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+  agrave: "à",
+  aacute: "á",
+  acirc: "â",
+  atilde: "ã",
+  auml: "ä",
+  aring: "å",
+  aelig: "æ",
+  ccedil: "ç",
+  egrave: "è",
+  eacute: "é",
+  ecirc: "ê",
+  euml: "ë",
+  igrave: "ì",
+  iacute: "í",
+  icirc: "î",
+  iuml: "ï",
+  ntilde: "ñ",
+  ograve: "ò",
+  oacute: "ó",
+  ocirc: "ô",
+  otilde: "õ",
+  ouml: "ö",
+  oslash: "ø",
+  ugrave: "ù",
+  uacute: "ú",
+  ucirc: "û",
+  uuml: "ü",
+  yacute: "ý",
+  yuml: "ÿ",
+  szlig: "ß",
+};
+
+function decodeHtmlEntities(text: string): string {
+  return text.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (entity, body: string) => {
+    if (body.startsWith("#")) {
+      const code = body[1].toLowerCase() === "x" ? parseInt(body.slice(2), 16) : parseInt(body.slice(1), 10);
+      return Number.isFinite(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : entity;
+    }
+    const decoded = HTML_ENTITY_CHARS[body.toLowerCase()];
+    if (!decoded) return entity;
+    return body[0] === body[0].toUpperCase() ? decoded.toUpperCase() : decoded;
+  });
+}
+
+const ENGLISH_STOPWORDS = new Set(["the", "and", "of", "to", "in", "is", "for", "with", "on", "that", "this", "are", "as", "by", "an", "be", "or", "it"]);
+const NON_ENGLISH_STOPWORDS: Record<string, string[]> = {
+  es: ["el", "la", "los", "las", "de", "que", "y", "en", "un", "una", "es", "para", "con", "por", "del"],
+  id: ["dan", "yang", "di", "ini", "itu", "dengan", "untuk", "adalah", "dari", "pada", "tidak", "akan", "juga"],
+  pt: ["o", "a", "os", "as", "de", "que", "e", "em", "um", "uma", "para", "com", "por", "do", "da"],
+  fr: ["le", "la", "les", "de", "des", "et", "est", "pour", "avec", "dans", "que", "qui", "une", "du"],
+  de: ["der", "die", "das", "und", "ist", "für", "mit", "den", "von", "zu", "im", "ein", "eine", "nicht"],
+  nl: ["de", "het", "een", "en", "van", "ik", "te", "dat", "die", "in", "is", "op", "met", "voor"],
+  it: ["il", "lo", "la", "i", "gli", "le", "di", "che", "e", "in", "un", "una", "per", "con", "del"],
+};
+
+export function detectNonEnglishText(text: string, lang?: string | null): boolean {
+  const primaryLang = lang?.trim().toLowerCase().split(/[-_]/)[0];
+  if (primaryLang && primaryLang !== "en") return true;
+  const decoded = decodeHtmlEntities(text).normalize("NFC");
+  const letters = decoded.match(/\p{L}/gu) ?? [];
+  if (!letters.length) return false;
+  const nonLatin = letters.filter((ch) => !/\p{Script=Latin}/u.test(ch)).length;
+  if (nonLatin / letters.length >= 0.1) return true;
+  const accented = letters.filter((ch) => /[\u00C0-\u024F\u1E00-\u1EFF]/.test(ch)).length;
+  if (accented >= 2 && accented / letters.length >= 0.02) return true;
+  const words = decoded.toLowerCase().match(/\p{L}+/gu) ?? [];
+  if (words.length < 8) return false;
+  const englishHits = words.filter((w) => ENGLISH_STOPWORDS.has(w)).length;
+  const bestNonEnglishHits = Math.max(
+    ...Object.values(NON_ENGLISH_STOPWORDS).map((stopwords) => words.filter((w) => stopwords.includes(w)).length),
+  );
+  return bestNonEnglishHits >= 3 && bestNonEnglishHits / words.length >= 0.08 && bestNonEnglishHits > englishHits;
+}
+
+function extractPageLanguage(html: string): string | null {
+  const htmlTag = html.match(/<html\b[^>]*>/i)?.[0];
+  const lang = htmlTag ? attr(htmlTag, "lang") ?? attr(htmlTag, "xml:lang") : null;
+  if (lang) return lang;
+  const metaRe = /<meta\b[^>]*>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = metaRe.exec(html))) {
+    const name = (attr(m[0], "name") ?? attr(m[0], "http-equiv") ?? "").toLowerCase();
+    if (name === "language" || name === "content-language") {
+      return attr(m[0], "content");
+    }
+  }
+  return null;
+}
+
 export function countSyllables(word: string): number {
   const w = word.toLowerCase().replace(/[^a-z]/g, "");
   if (!w) return 0;
@@ -2033,9 +2129,10 @@ export interface ReadabilityStats {
   flesch: number;
   grade: number;
   avgSentenceWords: number;
+  nonEnglish: boolean;
 }
 
-export function readabilityStats(text: string): ReadabilityStats {
+export function readabilityStats(text: string, lang?: string | null): ReadabilityStats {
   const words = text.split(/\s+/).filter(Boolean);
   const sentences = Math.max(
     1,
@@ -2052,11 +2149,12 @@ export function readabilityStats(text: string): ReadabilityStats {
     flesch: Math.round(flesch),
     grade: Math.round(grade * 10) / 10,
     avgSentenceWords: n ? Math.round((n / sentences) * 10) / 10 : 0,
+    nonEnglish: detectNonEnglishText(text, lang),
   };
 }
 
 async function analyzeReadability(url: string, page: FetchResult): Promise<SeoToolResult> {
-  const stats = readabilityStats(extractVisibleText(page.body));
+  const stats = readabilityStats(extractVisibleText(page.body), extractPageLanguage(page.body));
   const checks: WCheck[] = [];
   checks.push(
     mk(
@@ -2074,6 +2172,16 @@ async function analyzeReadability(url: string, page: FetchResult): Promise<SeoTo
       3,
     ),
   );
+  if (stats.nonEnglish) {
+    checks.push(
+      mk(
+        "Language calibration",
+        "warn",
+        "Non-English text detected. Flesch and grade are English-calibrated, so treat them as directional only.",
+        0,
+      ),
+    );
+  }
   checks.push(
     mk(
       "Sentence length",
@@ -2096,12 +2204,16 @@ async function analyzeReadability(url: string, page: FetchResult): Promise<SeoTo
     { label: "Grade level", value: String(stats.grade), status: stats.grade <= 9 ? "pass" : stats.grade <= 12 ? "warn" : "fail" },
     { label: "Avg words / sentence", value: String(stats.avgSentenceWords), status: stats.avgSentenceWords <= 20 ? "pass" : "warn" },
   ];
+  if (stats.nonEnglish) {
+    items.push({ label: "Language calibration", value: "English-calibrated", status: "warn" });
+  }
+  const languageNote = stats.nonEnglish ? " English-calibrated score; non-English text detected." : "";
   return finish(
     "readability",
     url,
     page,
     checks,
-    `Readability: Flesch ${stats.flesch}/100, grade ${stats.grade}, ${stats.avgSentenceWords} words per sentence over ${stats.words} words.`,
+    `Readability: Flesch ${stats.flesch}/100, grade ${stats.grade}, ${stats.avgSentenceWords} words per sentence over ${stats.words} words.${languageNote}`,
     { items },
   );
 }
