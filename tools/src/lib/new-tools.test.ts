@@ -10,6 +10,7 @@ import {
   collectHeadings,
   collectSecurityHeaders,
   countSyllables,
+  detectNonEnglishText,
   estimatePixelWidth,
   extractMetaDescription,
   extractTitle,
@@ -54,6 +55,35 @@ describe("extractVisibleText", () => {
   });
 });
 
+describe("detectNonEnglishText", () => {
+  it("does not flag plain English prose or one accented loanword", () => {
+    assert.equal(detectNonEnglishText("The quick brown fox jumps over the lazy dog."), false);
+    assert.equal(detectNonEnglishText("We met at the café to discuss the clear public report."), false);
+  });
+
+  it("flags accented, decomposed and entity-encoded Spanish prose", () => {
+    assert.equal(detectNonEnglishText("La información útil ayuda a los lectores."), true);
+    assert.equal(detectNonEnglishText("La informacio\u0301n u\u0301til ayuda a los lectores."), true);
+    assert.equal(detectNonEnglishText("La informaci&oacute;n &uacute;til ayuda a los lectores."), true);
+  });
+
+  it("flags meaningful non-Latin script text but not one foreign name", () => {
+    assert.equal(detectNonEnglishText("นี่คือประโยคภาษาไทยที่ชัดเจนและอ่านง่าย"), true);
+    assert.equal(
+      detectNonEnglishText("The report cites 李雷 in one paragraph about clear writing and simple public guidance."),
+      false,
+    );
+  });
+
+  it("recognizes unaccented Latin-script languages by stopwords or lang metadata", () => {
+    assert.equal(
+      detectNonEnglishText("Halaman ini membantu pembaca memahami informasi dengan jelas dan cepat."),
+      true,
+    );
+    assert.equal(detectNonEnglishText("Halaman ini jelas.", "id"), true);
+  });
+});
+
 describe("countSyllables", () => {
   it("handles short and silent-e words", () => {
     assert.equal(countSyllables("cat"), 1);
@@ -84,6 +114,11 @@ describe("readabilityStats", () => {
       "The conceptualization of interdisciplinary methodological frameworks necessitates a comprehensive re-evaluation of pre-existing paradigmatic assumptions.";
     const s = readabilityStats(dense);
     assert.ok(s.flesch < 40, `expected dense prose under 40, got ${s.flesch}`);
+  });
+
+  it("marks non-English prose as English-calibrated", () => {
+    const s = readabilityStats("La información útil ayuda a los lectores. El texto es claro y directo.");
+    assert.equal(s.nonEnglish, true);
   });
 
   it("handles empty text without dividing by zero", () => {
